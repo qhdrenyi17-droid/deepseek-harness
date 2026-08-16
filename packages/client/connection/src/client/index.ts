@@ -10,6 +10,7 @@ import { FixtureApiClient } from './fixture.ts'
 import { WebApiClient } from './web-api-client.ts'
 import { createWebConnectionRpc } from './rpc.ts'
 import { isLoopbackHostname } from '../loopback-hostname.ts'
+import { DISABLED_AUTH, webAuth, type ConnectionAuth } from './auth.ts'
 import type { ClientConnectionRpc } from '../rpc.ts'
 
 // ---- Contract re-exports (browser-safe apiproxy channels + core types) ----
@@ -40,12 +41,22 @@ export {
 // controller remains package-internal.
 export type { ConnectionConfig, ConnectionSinks, ConnectionState }
 export type { ClientConnectionRpc } from '../rpc.ts'
+export { webAuth, DISABLED_AUTH } from './auth.ts'
+export type { AuthStatus, ConnectionAuth } from './auth.ts'
 
 /** Observable Host description published by each completed connection handshake. */
 export interface HostDescriptionSource {
   /** Latest connected-generation description; absent before connect and while reconnecting. */
   getSnapshot(): HostDescription | undefined
   /** Subscribe to description replacement and connection loss. */
+  subscribe(listener: () => void): () => void
+}
+
+/** Observable coarse connection state (connected/reconnecting/auth-required). */
+export interface ConnectionStateSource {
+  /** Latest state; absent before the first state transition of a started loop. */
+  getSnapshot(): ConnectionState | undefined
+  /** Subscribe to state transitions. */
   subscribe(listener: () => void): () => void
 }
 
@@ -64,6 +75,10 @@ export interface ConnectionHandle {
   readonly isLoopback: boolean
   /** Generation-scoped Host facts, including native path-open capability. */
   readonly hostDescription: HostDescriptionSource
+  /** Coarse connection state, including the paused auth-required state. */
+  readonly state: ConnectionStateSource
+  /** Access-token gate face: status probe, login, and logout. */
+  readonly auth: ConnectionAuth
   /** Generic logical RPC channels over the same Connection transport. */
   readonly rpc: ClientConnectionRpc
   /**
@@ -75,6 +90,11 @@ export interface ConnectionHandle {
    * @returns stop handle for the loop.
    */
   start(sinks: ConnectionSinks, config?: ConnectionConfig): { stop(): void }
+  /**
+   * Resume a paused auth-required loop after a successful login. No-op when
+   * the loop is not paused.
+   */
+  retry(): void
 }
 
 /**
@@ -88,6 +108,7 @@ export function apply(ctx: Context): void {
   const api: IApiClient = fixtureClient ?? new WebApiClient()
   const rpc = fixtureClient?.rpc ?? createWebConnectionRpc()
   let started = false
+  let controller: ConnectionController | undefined
   let description: HostDescription | undefined
   const descriptionListeners = new Set<() => void>()
   const publishDescription = (next: HostDescription | undefined): void => {
@@ -101,6 +122,19 @@ export function apply(ctx: Context): void {
       }
     }
   }
+  let connectionState: ConnectionState | undefined
+  const stateListeners = new Set<() => void>()
+  const publishState = (next: ConnectionState | undefined): void => {
+    if (connectionState === next) return
+    connectionState = next
+    for (const listener of [...stateListeners]) {
+      try {
+        listener()
+      } catch (error) {
+        console.error('[web-runtime] connection-state listener threw:', error)
+      }
+    }
+  }
   const handle: ConnectionHandle = {
     api,
     isLoopback: pageLocation === undefined || isLoopbackHostname(pageLocation.hostname),
@@ -111,11 +145,19 @@ export function apply(ctx: Context): void {
         return () => { descriptionListeners.delete(listener) }
       },
     },
+    state: {
+      getSnapshot: () => connectionState,
+      subscribe: (listener) => {
+        stateListeners.add(listener)
+        return () => { stateListeners.delete(listener) }
+      },
+    },
+    auth: fixtureClient !== undefined ? DISABLED_AUTH : webAuth(),
     rpc,
     start(sinks, config) {
       if (started) throw new Error('connection: the stream loop is already owned by another consumer')
       started = true
-      const controller = new ConnectionController(api, {
+      controller = new ConnectionController(api, {
         ...sinks,
         onConnected: (next) => {
           publishDescription(next)
@@ -128,16 +170,22 @@ export function apply(ctx: Context): void {
         },
         onStateChange: (state) => {
           if (state === 'reconnecting') publishDescription(undefined)
+          publishState(state)
           sinks.onStateChange?.(state)
         },
       }, config ?? {})
       controller.start()
       return {
         stop: () => {
-          controller.stop()
+          controller?.stop()
+          controller = undefined
           publishDescription(undefined)
+          publishState(undefined)
         },
       }
+    },
+    retry: () => {
+      controller?.retry()
     },
   }
   ctx.provide('connection', handle)

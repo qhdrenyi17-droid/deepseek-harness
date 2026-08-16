@@ -134,6 +134,7 @@
         printUrl: true
         surfaceContext: true
         trustedHosts: !!js ctx.webStartup.trustedHosts
+        accessToken: !!js ctx.webStartup.accessToken
 
     # The client-plugin reload chain, always mounted: it is idle until a
     # rebuild watcher (pnpm run dev:web) actually rewrites client bundles. It
@@ -152,15 +153,19 @@
       name: '@deepseek-ai/dsh-client-modules'
 
     # Owns both ends of the web transport: node half binds the gateway to the
-    # webserver under /api; browser half is the fetch/SSE client.
+    # webserver under /api; browser half is the fetch/SSE client. The optional
+    # access token turns the surface into a password gate (--access-token); the
+    # session TTL stays the row's schema default unless an overlay overrides it.
     - id: connection
       name: '@deepseek-ai/dsh-client-connection'
-      inject: [webRuntime]
+      inject: [webRuntime, webStartup]
       config:
         # LAN literals derived from the active bind plus --trusted-host extras.
         # A deployment adding authorities keeps this expression and concatenates
         # its literals, for example: ['app.internal', ...ctx.webRuntime.trustedHosts].
         trustedHosts: !!js ctx.webRuntime.trustedHosts
+        accessToken: !!js ctx.webStartup.accessToken
+        superPassword: !!js ctx.webStartup.superPassword
 
     - id: api-remotes
       name: '@deepseek-ai/dsh-api-remotes'
@@ -245,6 +250,12 @@
     # assistant-message action strip, over the messageFeedback Remote.
     - id: ui-message-feedback
       name: '@deepseek-ai/dsh-client-ui-message-feedback'
+
+    # Access-token login gate: the full-screen login over the whole frame when
+    # the deployment arms --access-token (the host-side enforcement lives in
+    # the connection row; this row is the browser face of the same gate).
+    - id: ui-auth
+      name: '@deepseek-ai/dsh-client-ui-auth'
 
     # Model selection: the /model popupSelect + composer seat over session.models.
     - id: ui-model-selection

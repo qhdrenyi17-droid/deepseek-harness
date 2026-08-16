@@ -47,12 +47,15 @@ export interface Config {
   surfaceContext: boolean
   /** Explicit `--trusted-host` authorities from this invocation. */
   trustedHosts: string[]
+  /** `--access-token` from this invocation; absent means no gate. */
+  accessToken?: string
 }
 
 export const Config: z<Config> = z.object({
   printUrl: z.boolean().default(true),
   surfaceContext: z.boolean().default(true),
   trustedHosts: z.array(String).default([]),
+  accessToken: z.string(),
 })
 
 /** Bind-dependent Web values shared by the trust fence and URL display. */
@@ -133,6 +136,16 @@ export const internals: { resolveDistIndex: () => string } = { resolveDistIndex 
  * @param config - validated {@link Config}.
  */
 export function apply(ctx: Context, config: Config): void {
+  // OpenClaw-style guardrail, operator-facing: trusted remote authorities
+  // without a token leave the surface open to everyone who can reach the URL.
+  // The URL line below is the precedent for boot messages on this channel;
+  // the enforcing plugin also logs through the logger for composed surfaces.
+  if (config.trustedHosts.length > 0 && (config.accessToken === undefined || config.accessToken === '')) {
+    console.warn(
+      'dsh web: serving trusted remote authorities without an access token — anyone who can open this URL can operate the agent. '
+      + 'Restart with `--access-token <secret>` to gate the surface behind a login.',
+    )
+  }
   const runtime = resolveLanTrust(ctx.webServer.host, config.trustedHosts)
   // Release dependent rows only after bind-dependent trust has been sampled once.
   ctx.provide(WEB_RUNTIME_SERVICE, runtime)

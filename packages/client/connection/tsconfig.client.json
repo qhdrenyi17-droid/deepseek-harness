@@ -15,7 +15,9 @@
     "src/client/rpc.ts",
     "src/client/web-api-client.ts",
     "src/loopback-hostname.ts",
-    "src/rpc.ts"
+    "src/rpc.ts",
+    "src/client/auth.ts",
+    "src/auth-paths.ts"
   ],
   "references": [
     {

@@ -38,7 +38,7 @@ interface Config {
 }
 ```
 
-`host` accepts only `127.0.0.1` (default posture) and `0.0.0.0` (deliberate network exposure); there is no TLS, auth, or origin policy, so a non-loopback bind exposes the server to that network. The dist location is an assembly fact of the frontend plugin that claims the seat.
+`host` accepts only `127.0.0.1` (default posture) and `0.0.0.0` (deliberate network exposure); this package carries no TLS, auth, or origin policy, so a non-loopback bind exposes the server to that network. Authentication for the Web composition is layered on top of the `/api` transport instead: `dsh-client-connection` can arm an [access-token gate](../../packages/client/connection/README.md#access-token-gate) (`--access-token`) that requires a session cookie for every `/api` request and event WebSocket, with the browser login face in `dsh-client-ui-auth`; TLS remains a proxy concern. The dist location is an assembly fact of the frontend plugin that claims the seat.
 
 ## The service
 

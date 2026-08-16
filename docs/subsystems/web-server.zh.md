@@ -38,7 +38,7 @@ interface Config {
 }
 ```
 
-`host` 只接受 `127.0.0.1`（默认姿态）和 `0.0.0.0`（刻意的网络暴露）；没有 TLS、认证或 origin 策略，因此绑定到非回环地址会把服务器暴露给该网络。dist 位置是认领席位的前端插件的组装事实。
+`host` 只接受 `127.0.0.1`（默认姿态）和 `0.0.0.0`（刻意的网络暴露）；本包自身没有 TLS、认证或 origin 策略，因此绑定到非回环地址会把服务器暴露给该网络。Web 组合的认证叠加在 `/api` 传输层之上：`dsh-client-connection` 可启用[访问令牌门](../../packages/client/connection/README.md#access-token-gate)（`--access-token`），要求每个 `/api` 请求与事件 WebSocket 都携带会话 Cookie，浏览器登录界面在 `dsh-client-ui-auth`；TLS 仍是代理的职责。dist 位置是认领席位的前端插件的组装事实。
 
 ## 服务
 

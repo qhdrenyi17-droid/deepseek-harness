@@ -35,6 +35,18 @@ async function mount(): Promise<Bench> {
       getSnapshot: () => undefined,
       subscribe: () => () => {},
     },
+    state: {
+      getSnapshot: () => undefined,
+      subscribe: () => () => {},
+    },
+    auth: {
+      status: async () => ({ enabled: false, authenticated: true }),
+      login: async () => true,
+      logout: async () => {},
+      questions: async () => [],
+      recover: async () => true,
+    },
+    retry: () => {},
     rpc: {
       call: () => Promise.reject(new Error('unexpected generic RPC call')),
     },

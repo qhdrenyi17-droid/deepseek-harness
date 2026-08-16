@@ -3,7 +3,7 @@ import { EventEmitter, once } from 'node:events'
 import { createServer, request as httpRequest } from 'node:http'
 import { PassThrough, Readable } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'node:net'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ApiProxy } from '@deepseek-ai/dsh-host-apiproxy/api'
@@ -56,12 +56,12 @@ function fakeRawPost(headers: Record<string, string>, url: string, body: string)
 }
 
 /** Response recorder compatible with both the fence's short-circuit and the bridge. */
-function fakeResponse(): { response: ServerResponse; state: { status?: number; body?: unknown } } {
-  const state: { status?: number; body?: unknown } = {}
+function fakeResponse(): { response: ServerResponse; state: { status?: number; headers?: Record<string, string>; body?: unknown } } {
+  const state: { status?: number; headers?: Record<string, string>; body?: unknown } = {}
   const chunks: Buffer[] = []
   const response = Object.assign(new EventEmitter(), {
     writableEnded: false,
-    writeHead(value: number) { state.status = value; return this },
+    writeHead(value: number, headers?: Record<string, string>) { state.status = value; if (headers !== undefined) state.headers = headers; return this },
     write(value: string | Uint8Array) { chunks.push(Buffer.from(value)); return true },
     end(this: { writableEnded: boolean }, value?: unknown) {
       if (typeof value === 'string' || value instanceof Uint8Array) chunks.push(Buffer.from(value))
@@ -74,7 +74,7 @@ function fakeResponse(): { response: ServerResponse; state: { status?: number; b
   return { response, state }
 }
 
-async function mounted(config?: { trustedHosts?: string[] }): Promise<{
+async function mounted(config?: { trustedHosts?: string[]; accessToken?: string; sessionTtlMs?: number; superPassword?: string; recoveryQuestions?: { question: string; answer: string }[] }): Promise<{
   routes: WebRoute[]
   upgrades: WebUpgradeRoute[]
   dispose: () => Promise<void>
@@ -189,6 +189,41 @@ describe('connection node half', () => {
     const read = fakeResponse()
     await routes[0]!.handler(fakeRequest({ host: 'harness.example' }), read.response)
     expect(read.state.status).not.toBe(403)
+    await dispose()
+  })
+
+  it('lifts the privileged-method loopback pin for an authenticated request when the gate is armed', async () => {
+    const { routes, dispose } = await mounted({
+      trustedHosts: ['harness.example'],
+      accessToken: 'gate-secret',
+    })
+    const route = routes[0]!
+    // No session: the gate answers 401 before the privileged pin is even asked.
+    const anonymous = fakeResponse()
+    await route.handler(fakeRequest({ host: 'harness.example' }), anonymous.response)
+    expect(anonymous.state.status).toBe(401)
+
+    // Login through the same route, then the authenticated trusted-host caller
+    // reaches the configuration plane (404 is the empty proxy's carrier answer
+    // — the fence and pin both passed).
+    const login = fakeResponse()
+    await route.handler(
+      fakePost({ host: '127.0.0.1:3080' }, '/api/auth/login', { token: 'gate-secret' }),
+      login.response,
+    )
+    const sessionId = login.state.headers?.['set-cookie']!.split(';')[0]!.split('=')[1]!
+    const admitted = fakeResponse()
+    await route.handler(
+      fakeRequest({ host: 'harness.example', cookie: `dsh_session=${sessionId}` }, '/api/settings.describe'),
+      admitted.response,
+    )
+    expect(admitted.state.status).toBe(404)
+
+    // Loopback without a session stays refused (gate), and an armed gate still
+    // refuses unauthenticated trusted-host callers entirely.
+    const loopbackAnonymous = fakeResponse()
+    await route.handler(fakeRequest({ host: '127.0.0.1:3080' }), loopbackAnonymous.response)
+    expect(loopbackAnonymous.state.status).toBe(401)
     await dispose()
   })
 
@@ -491,5 +526,164 @@ describe('connection node half over a real HTTP server', () => {
       await close()
       await dispose()
     }
+  })
+})
+
+describe('access-token gate wiring', () => {
+  const TOKEN = 'gate-secret'
+
+  it('warns loudly when trusted remote authorities are served without an access token', async () => {
+    const ctx = new Context()
+    const routes: WebRoute[] = []
+    const upgrades: WebUpgradeRoute[] = []
+    ctx.provide('webServer', fakeHttpServer(routes, upgrades) as WebServer)
+    ctx.provide('apiProxy', {} as unknown as ApiProxy)
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    const fiber = ctx.plugin({ inject: [...inject], apply }, { trustedHosts: ['harness.example'] })
+    await fiber.await()
+    try {
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('without an access token'),
+      )
+    } finally {
+      warn.mockRestore()
+      await fiber.dispose()
+    }
+    // An armed gate silences the warning: the deployment is protected.
+    const armed = await mounted({ trustedHosts: ['harness.example'], accessToken: TOKEN })
+    await armed.dispose()
+  })
+
+  it('fails the load on an explicit empty accessToken', async () => {
+    const routes: WebRoute[] = []
+    const upgrades: WebUpgradeRoute[] = []
+    const ctx = new Context()
+    ctx.provide('webServer', fakeHttpServer(routes, upgrades) as WebServer)
+    ctx.provide('apiProxy', {} as unknown as ApiProxy)
+    const fiber = ctx.plugin({ inject: [...inject], apply }, { accessToken: '' })
+    await expect(fiber).rejects.toThrow(/accessToken and superPassword must not be empty/)
+    expect(routes).toHaveLength(0)
+    expect(upgrades).toHaveLength(0)
+  })
+
+  it('answers 401 without a session and admits requests once one is minted, over the /api route', async () => {
+    const { routes, dispose } = await mounted({ accessToken: TOKEN })
+    const route = routes[0]!
+    // No session: refused before any RPC dispatch.
+    const denied = fakeResponse()
+    await route.handler(fakeRequest({ host: '127.0.0.1:3080' }), denied.response)
+    expect(denied.state).toMatchObject({ status: 401, body: 'unauthorized' })
+
+    // Login over the same route (the fence passes; the gate mints a cookie).
+    const login = fakeResponse()
+    await route.handler(
+      fakePost({ host: '127.0.0.1:3080' }, '/api/auth/login', { token: 'gate-secret' }),
+      login.response,
+    )
+    expect(login.state.status).toBe(200)
+    const setCookie = login.state.headers?.['set-cookie']
+    expect(setCookie).toContain('HttpOnly')
+    expect(setCookie).toContain('SameSite=Strict')
+    const sessionId = setCookie!.split(';')[0]!.split('=')[1]!
+
+    // With the session cookie the bridge runs (404 is the empty proxy's
+    // carrier answer — the gate passed).
+    const admitted = fakeResponse()
+    await route.handler(
+      fakeRequest({ host: '127.0.0.1:3080', cookie: `dsh_session=${sessionId}` }),
+      admitted.response,
+    )
+    expect(admitted.state.status).toBe(404)
+
+    // A wrong token never mints a session.
+    const badLogin = fakeResponse()
+    await route.handler(
+      fakePost({ host: '127.0.0.1:3080' }, '/api/auth/login', { token: 'wrong' }),
+      badLogin.response,
+    )
+    expect(badLogin.state.status).toBe(401)
+    await dispose()
+  })
+
+  it('serves the recovery endpoints without a session when configured', async () => {
+    const { routes, dispose } = await mounted({
+      accessToken: TOKEN,
+      recoveryQuestions: [{ question: 'First pet?', answer: 'Rex' }],
+    })
+    const route = routes[0]!
+    const listed = fakeResponse()
+    await route.handler(fakeRequest({ host: '127.0.0.1:3080' }, '/api/auth/recovery-questions'), listed.response)
+    expect(listed.state.status).toBe(200)
+    expect(JSON.parse(String(listed.state.body))).toEqual({
+      enabled: true,
+      questions: ['First pet?'],
+    })
+
+    const wrong = fakeResponse()
+    await route.handler(
+      fakePost({ host: '127.0.0.1:3080' }, '/api/auth/recover', { answers: ['Wrong'] }),
+      wrong.response,
+    )
+    expect(wrong.state.status).toBe(401)
+
+    const recovered = fakeResponse()
+    await route.handler(
+      fakePost({ host: '127.0.0.1:3080' }, '/api/auth/recover', { answers: ['Rex'] }),
+      recovered.response,
+    )
+    expect(recovered.state.status).toBe(200)
+    const sessionId = recovered.state.headers?.['set-cookie']!.split(';')[0]!.split('=')[1]!
+    const admitted = fakeResponse()
+    await route.handler(
+      fakeRequest({ host: '127.0.0.1:3080', cookie: `dsh_session=${sessionId}` }),
+      admitted.response,
+    )
+    expect(admitted.state.status).toBe(404) // carrier answered: the session admitted the caller
+    await dispose()
+  })
+
+  it('serves the auth endpoints without a session and reports status truthfully', async () => {
+    const { routes, dispose } = await mounted({ accessToken: TOKEN })
+    const route = routes[0]!
+    const status = fakeResponse()
+    await route.handler(fakeRequest({ host: '127.0.0.1:3080' }, '/api/auth/status'), status.response)
+    expect(status.state.status).toBe(200)
+    expect(JSON.parse(String(status.state.body))).toEqual({ enabled: true, authenticated: false })
+
+    const login = fakeResponse()
+    await route.handler(
+      fakePost({ host: '127.0.0.1:3080' }, '/api/auth/login', { token: 'gate-secret' }),
+      login.response,
+    )
+    const sessionId = login.state.headers?.['set-cookie']!.split(';')[0]!.split('=')[1]!
+    const authenticated = fakeResponse()
+    await route.handler(
+      fakeRequest({ host: '127.0.0.1:3080', cookie: `dsh_session=${sessionId}` }, '/api/auth/status'),
+      authenticated.response,
+    )
+    expect(JSON.parse(String(authenticated.state.body))).toEqual({ enabled: true, authenticated: true })
+
+    const logout = fakeResponse()
+    await route.handler(
+      fakePost({ host: '127.0.0.1:3080', cookie: `dsh_session=${sessionId}` }, '/api/auth/logout', {}),
+      logout.response,
+    )
+    expect(logout.state.status).toBe(200)
+    expect(logout.state.headers?.['set-cookie']).toContain('Max-Age=0')
+    await dispose()
+  })
+
+  it('rejects event WebSocket upgrades without a session on a gated deployment', async () => {
+    const { upgrades, dispose } = await mounted({ accessToken: TOKEN })
+    const socket = new PassThrough()
+    const chunks: Buffer[] = []
+    socket.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+    const ended = once(socket, 'end')
+    await upgrades[0]!.handler(fakeRequest({ host: '127.0.0.1:3080' }, MUX_EVENTS_PATH), socket, Buffer.alloc(0))
+    await ended
+    const response = Buffer.concat(chunks).toString()
+    expect(response).toContain('HTTP/1.1 401 Unauthorized')
+    expect(response).toContain('unauthorized')
+    await dispose()
   })
 })

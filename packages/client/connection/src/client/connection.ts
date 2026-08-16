@@ -1,4 +1,5 @@
 import type { HostDescription, IApiClient, HostFrame, MuxFrame, RpcRequest } from './api.ts'
+import { TransportHttpError } from './api.ts'
 
 /** Reconnect/backoff tunables (deployment-varying — no hardcoded tunables; these become the
  *  future `ctx.connection` plugin's Config). All fields optional; defaults below. */
@@ -36,8 +37,10 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** Coarse connection state for the UI: 'connected' after each generation's handshake,
- *  'reconnecting' the moment the generation fails (covers the whole backoff+retry span). */
-export type ConnectionState = 'connected' | 'reconnecting'
+ *  'reconnecting' the moment the generation fails (covers the whole backoff+retry span),
+ *  'auth-required' when the server refused a generation with HTTP 401 and the loop is
+ *  paused until {@link ConnectionController.retry} is called after a login. */
+export type ConnectionState = 'connected' | 'reconnecting' | 'auth-required'
 
 /** Frame sink callbacks: the Controller owns the physical streams; business dispatch belongs to
  *  SessionManager. */
@@ -65,6 +68,10 @@ export class ConnectionController {
   private running = false
   private lastState: ConnectionState | null = null
   private readonly config: Required<ConnectionConfig>
+  /** Resolver for the auth-required pause; set while the loop waits for a login. */
+  private resume: (() => void) | undefined
+  /** Whether the latest generation failure was an HTTP 401 (access-token refusal). */
+  private authRequired = false
 
   constructor(
     private readonly api: IApiClient,
@@ -86,6 +93,19 @@ export class ConnectionController {
     this.running = false
     this.current?.abort()
     this.current = null
+    this.resume?.()
+    this.resume = undefined
+  }
+
+  /**
+   * Resume a paused auth-required loop with a fresh generation. No-op when
+   * the loop is not paused. The caller owns the login: it must have minted a
+   * session cookie before retrying, or the next generation 401s again.
+   */
+  retry(): void {
+    const resume = this.resume
+    this.resume = undefined
+    resume?.()
   }
 
   private backoffDelay(attempt: number): number {
@@ -153,13 +173,24 @@ export class ConnectionController {
         if (this.isGenerationActive(ac)) {
           this.callSink(() => { this.sinks.onConnected?.(descriptionResult.value) })
         }
-      } catch {
+      } catch (error) {
         // Transport failure: treat as generation failure, fall through to the shared backoff.
         if (!ac.signal.aborted) ac.abort()
+        // An access-token refusal is not a transient outage: retrying would
+        // only re-401. Park the loop in 'auth-required' and wait for retry().
+        if (error instanceof TransportHttpError && error.status === 401) this.authRequired = true
       }
 
       await failed
       if (!this.isRunning()) return
+      if (this.authRequired) {
+        this.authRequired = false
+        this.emitState('auth-required')
+        await new Promise<void>((resolve) => { this.resume = resolve })
+        if (!this.isRunning()) return
+        this.attempt = 0
+        continue
+      }
       this.emitState('reconnecting')
       this.attempt += 1
       console.warn(`[web-runtime] connection lost, retry #${this.attempt}`)

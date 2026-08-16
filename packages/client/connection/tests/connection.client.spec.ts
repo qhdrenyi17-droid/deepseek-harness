@@ -8,6 +8,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import type { SessionId } from '../src/client/api.ts'
+import { TransportHttpError } from '../src/client/api.ts'
 import type { ConnectionState } from '../src/client/connection.ts'
 import { ConnectionController } from '../src/client/connection.ts'
 import { FakeApiClient, deferred, ok } from './fake-api.client.ts'
@@ -317,6 +318,63 @@ describe('connection lifecycle', () => {
       expect(api.callsOf('host.describe')).toHaveLength(1)
     } finally {
       controller.stop()
+    }
+  })
+
+  it('parks on an HTTP 401 in auth-required and resumes with a fresh generation after retry()', async () => {
+    const api = new FakeApiClient()
+    let describeCalls = 0
+    api.onDescribe = () => {
+      describeCalls++
+      return describeCalls === 1
+        ? Promise.reject(new TransportHttpError(401, '/api/host.describe'))
+        : Promise.resolve(ok({ version: '0', cwd: '/f', attachedSessions: 0, canOpenPath: true }))
+    }
+    const states: ConnectionState[] = []
+    let connected = 0
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const controller = new ConnectionController(api, {
+      onConnected: () => { connected++ },
+      onStateChange: state => states.push(state),
+    }, FAST)
+    controller.start()
+    try {
+      await vi.waitFor(() => { expect(states).toEqual(['auth-required']) })
+      // Paused: no backoff storm while the operator has not logged in.
+      await new Promise(resolve => setTimeout(resolve, 60))
+      expect(describeCalls).toBe(1)
+      controller.retry()
+      await vi.waitFor(() => { expect(connected).toBe(1) })
+      expect(describeCalls).toBe(2)
+      expect(states).toEqual(['auth-required', 'connected'])
+    } finally {
+      controller.stop()
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('retry() outside the auth-required pause is a no-op', () => {
+    const api = new FakeApiClient()
+    const controller = new ConnectionController(api, {}, FAST)
+    expect(() => controller.retry()).not.toThrow()
+  })
+
+  it('stop() unblocks a paused auth-required loop and no generation follows', async () => {
+    const api = new FakeApiClient()
+    api.onDescribe = () => Promise.reject(new TransportHttpError(401, '/api/host.describe'))
+    const states: ConnectionState[] = []
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const controller = new ConnectionController(api, {
+      onStateChange: state => states.push(state),
+    }, FAST)
+    controller.start()
+    try {
+      await vi.waitFor(() => { expect(states).toEqual(['auth-required']) })
+      controller.stop()
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(api.callsOf('host.describe')).toHaveLength(1)
+    } finally {
+      warnSpy.mockRestore()
     }
   })
 })

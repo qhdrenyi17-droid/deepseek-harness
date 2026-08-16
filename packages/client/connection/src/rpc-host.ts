@@ -13,6 +13,14 @@ import {
 } from '@deepseek-ai/dsh-host-apiproxy/api'
 import { bridge, type FetchHandler } from './http-bridge.ts'
 import { isTrustedApiRequest } from './api-request-trust.ts'
+import {
+  AccessGate,
+  AUTH_LOGIN_PATH,
+  AUTH_LOGOUT_PATH,
+  AUTH_RECOVER_PATH,
+  AUTH_RECOVERY_QUESTIONS_PATH,
+  AUTH_STATUS_PATH,
+} from './access-gate.ts'
 import { API_PATH } from './api-path.ts'
 import type {
   ConnectionRpcEndpointMatcher,
@@ -47,8 +55,13 @@ export class HostConnectionService extends Service implements HostConnectionHand
    * Provide the Host half over the active HTTP server.
    * @param ctx - owning Connection plugin context.
    * @param trustedHosts - deployment authorities accepted by trusted-host channels.
+   * @param gate - the access-token gate; every shared-channel request passes it.
    */
-  constructor(ctx: Context, private readonly trustedHosts: readonly string[]) {
+  constructor(
+    ctx: Context,
+    private readonly trustedHosts: readonly string[],
+    private readonly gate: AccessGate,
+  ) {
     super(ctx, 'connection')
   }
 
@@ -74,6 +87,21 @@ export class HostConnectionService extends Service implements HostConnectionHand
   ): FetchHandler {
     return {
       fetch: (request) => {
+        // Access-token gate first: its auth endpoints stay reachable without a
+        // session (login and recovery must bootstrap one), every other shared
+        // request needs one. The browser-trust fence already ran in the route
+        // handler, so a 401 here is an unauthenticated-but-trusted caller.
+        if (this.gate.enabled) {
+          const pathname = new URL(request.url).pathname
+          if (pathname === AUTH_LOGIN_PATH) return this.gate.login(request)
+          if (pathname === AUTH_LOGOUT_PATH) return this.gate.logout(request)
+          if (pathname === AUTH_STATUS_PATH) return this.gate.status(request)
+          if (pathname === AUTH_RECOVER_PATH) return this.gate.recover(request)
+          if (pathname === AUTH_RECOVERY_QUESTIONS_PATH) return this.gate.recoveryQuestionList()
+          if (!this.gate.hasSession(request.headers)) {
+            return Promise.resolve(new Response('unauthorized', { status: 401 }))
+          }
+        }
         const endpoint = endpointFromPath(channel, new URL(request.url).pathname)
         const interceptor = this.interceptors.get(channel)
         if (endpoint === undefined || interceptor === undefined || !interceptor.matches(endpoint)) {

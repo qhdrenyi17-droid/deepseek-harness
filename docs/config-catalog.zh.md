@@ -409,10 +409,40 @@ export interface ConnectionConfig {
   trustedHosts?: string[]
   /** Maximum buffered JSON body for every `/api` request. */
   maxRequestBodyBytes?: number
+  /**
+   * Access token guarding every `/api` request and event WebSocket when set.
+   * The browser must log in through `/api/auth/login` to mint a session
+   * cookie; absent or empty serves without authentication. An explicit empty
+   * string is a misconfiguration and fails the load.
+   */
+  accessToken?: string
+  /** How long one login session stays valid. */
+  sessionTtlMs?: number
+  /**
+   * Independent recovery password accepted by the login endpoint regardless
+   * of `accessToken` changes — the operator's "cannot lock myself out"
+   * credential. An explicit empty string fails the load like `accessToken`.
+   */
+  superPassword?: string
+  /**
+   * Optional last-resort security questions: answering every one through
+   * `/api/auth/recover` mints a session without any password. Question texts
+   * are served to the recovery form; answers are compared through in-memory
+   * hashes only.
+   */
+  recoveryQuestions?: RecoveryQuestionConfig[]
+}
+
+/** One recovery security question configured in `connection.recoveryQuestions`. */
+export interface RecoveryQuestionConfig {
+  /** The question text served to the recovery form. */
+  question: string
+  /** The expected answer, compared through its hash only; the API never returns it. */
+  answer: string
 }
 ```
 
-来源：[`packages/client/connection/src/index.ts:50`](../packages/client/connection/src/index.ts)
+来源：[`packages/client/connection/src/index.ts:59`](../packages/client/connection/src/index.ts)
 
 <a id="deepseek-aidsh-client-hmr"></a>
 
@@ -2886,6 +2916,8 @@ export interface Config {
   surfaceContext: boolean
   /** Explicit `--trusted-host` authorities from this invocation. */
   trustedHosts: string[]
+  /** `--access-token` from this invocation; absent means no gate. */
+  accessToken?: string
 }
 ```
 
@@ -3034,6 +3066,7 @@ export interface Config {
 - `@deepseek-ai/dsh-client-modules` — 需要 `webServer` · `loader`（[`packages/client/modules/src/index.ts`](../packages/client/modules/src/index.ts)）
 - `@deepseek-ai/dsh-client-runtime`（[`packages/client/runtime/src/index.ts`](../packages/client/runtime/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-agent-preset`（[`packages/client/ui-agent-preset/src/index.ts`](../packages/client/ui-agent-preset/src/index.ts)）
+- `@deepseek-ai/dsh-client-ui-auth`（[`packages/client/ui-auth/src/index.ts`](../packages/client/ui-auth/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-commands`（[`packages/client/ui-commands/src/index.ts`](../packages/client/ui-commands/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-conversation`（[`packages/client/ui-conversation/src/index.ts`](../packages/client/ui-conversation/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-cordis`（[`packages/extensions/ui-cordis/src/index.ts`](../packages/extensions/ui-cordis/src/index.ts)）

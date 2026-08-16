@@ -27,6 +27,10 @@ export interface WebStartupValues {
   port?: number
   /** Explicit `--trusted-host` authorities, in argument order. */
   trustedHosts: string[]
+  /** `--access-token`, absent when the invocation did not name one. */
+  accessToken?: string
+  /** `--super-password`, absent when the invocation did not name one. */
+  superPassword?: string
 }
 
 /** The web flag family, as commander parsed it. */
@@ -34,6 +38,8 @@ interface WebOptions {
   host?: string
   port?: string
   trustedHost?: string[]
+  accessToken?: string
+  superPassword?: string
 }
 
 /**
@@ -48,10 +54,13 @@ function webCommand(): Command {
     .option('--host <host>', 'bind host')
     .option('--port <port>', 'listen port; pass 0 to let the OS pick a free one')
     .option('--trusted-host <authority...>', 'extra authority the /api browser-trust fence accepts (host or host:port; repeatable)')
+    .option('--access-token <token>', 'require this access token from every browser before /api serves it (login screen)')
+    .option('--super-password <secret>', 'independent recovery password the login screen also accepts, whatever --access-token is later set to')
     .addHelpText('after', `
 Examples:
   dsh --profile web                          serve on the composed host and port
   dsh --profile web --port 8080              serve on another port
+  dsh --profile web --access-token secret    gate the UI behind a login
 `)
 }
 
@@ -72,10 +81,15 @@ export function apply(ctx: Context): void {
     if (options.port !== undefined && !/^\d+$/.test(options.port)) {
       program.error(`error: --port must be a number, got ${JSON.stringify(options.port)}`)
     }
+    if (options.accessToken === '' || options.superPassword === '') {
+      program.error('error: --access-token and --super-password must not be empty; omit them to serve without authentication')
+    }
     ctx.provide(WEB_STARTUP_SERVICE, {
       ...options.host !== undefined && { host: options.host },
       ...options.port !== undefined && { port: Number(options.port) },
       trustedHosts: options.trustedHost ?? [],
+      ...options.accessToken !== undefined && { accessToken: options.accessToken },
+      ...options.superPassword !== undefined && { superPassword: options.superPassword },
     } satisfies WebStartupValues)
   })
   parseCmdline(ctx, program)

@@ -8,6 +8,7 @@ import { toFetchHandler } from '@deepseek-ai/dsh-host-apiproxy'
 import { API_PATH, HOST_EVENTS_PATH, MUX_EVENTS_PATH } from './api-path.ts'
 import { bridge, DEFAULT_MAX_REQUEST_BODY_BYTES } from './http-bridge.ts'
 import { assertTrustedAuthority, isTrustedApiRequest } from './api-request-trust.ts'
+import { AccessGate, DEFAULT_SESSION_TTL_MS } from './access-gate.ts'
 import { HostConnectionService } from './rpc-host.ts'
 import { rejectWebSocketUpgrade, WebSocketDownlinks } from './websocket-downlink.ts'
 
@@ -46,6 +47,14 @@ function assertImageBodyCapacity(ctx: Context, maxRequestBodyBytes: number): voi
 /** Services required before providing Connection; API Proxy is an optional `/api` fallback. */
 export const inject = ['webServer']
 
+/** One recovery security question configured in `connection.recoveryQuestions`. */
+export interface RecoveryQuestionConfig {
+  /** The question text served to the recovery form. */
+  question: string
+  /** The expected answer, compared through its hash only; the API never returns it. */
+  answer: string
+}
+
 /** Plugin config: the deployment's non-loopback serving authorities. */
 export interface ConnectionConfig {
   /**
@@ -59,28 +68,61 @@ export interface ConnectionConfig {
   trustedHosts?: string[]
   /** Maximum buffered JSON body for every `/api` request. */
   maxRequestBodyBytes?: number
+  /**
+   * Access token guarding every `/api` request and event WebSocket when set.
+   * The browser must log in through `/api/auth/login` to mint a session
+   * cookie; absent or empty serves without authentication. An explicit empty
+   * string is a misconfiguration and fails the load.
+   */
+  accessToken?: string
+  /** How long one login session stays valid. */
+  sessionTtlMs?: number
+  /**
+   * Independent recovery password accepted by the login endpoint regardless
+   * of `accessToken` changes — the operator's "cannot lock myself out"
+   * credential. An explicit empty string fails the load like `accessToken`.
+   */
+  superPassword?: string
+  /**
+   * Optional last-resort security questions: answering every one through
+   * `/api/auth/recover` mints a session without any password. Question texts
+   * are served to the recovery form; answers are compared through in-memory
+   * hashes only.
+   */
+  recoveryQuestions?: RecoveryQuestionConfig[]
 }
 
 export const Config: z<ConnectionConfig> = z.object({
   trustedHosts: z.array(String).default([]),
   maxRequestBodyBytes: z.natural().min(1).default(DEFAULT_MAX_REQUEST_BODY_BYTES),
+  // Schemastery object fields are optional unless `.required()`; absent means
+  // no gate, and an explicit empty value fails the load in apply.
+  accessToken: z.string(),
+  sessionTtlMs: z.natural().min(1).default(DEFAULT_SESSION_TTL_MS),
+  superPassword: z.string(),
+  recoveryQuestions: z.array(z.object({
+    question: z.string(),
+    answer: z.string(),
+  })),
 })
 
 /**
- * Methods gated to loopback even on a trusted-host deployment. Native dialogs
- * act on the host machine; the settings and credential domains mutate the
- * user's configuration and secret store, and READING them is equally
+ * Methods gated to loopback while no access-token gate is armed. Native
+ * dialogs act on the host machine; the settings and credential domains mutate
+ * the user's configuration and secret store, and READING them is equally
  * privileged — `settings.describe` returns every exposed namespace's
  * configuration and `credentials.describe` reports whether an arbitrary
  * environment-variable name is configured and where from, which is
  * reconnaissance no anonymous caller should have. `trustedHosts` is a
- * DNS-rebinding fence, explicitly not authentication, so the whole
- * configuration plane stays loopback-same-origin until a real authentication
- * layer exists. `llm.discoverModels` belongs to that plane on both counts: it
- * carries a draft credential, and it makes the HOST issue a GET to a URL the
- * caller chose and reports back the status or the parsed body — an anonymous
- * LAN caller would have a probe for whatever the host can reach and the
- * browser cannot.
+ * DNS-rebinding fence, explicitly not authentication, so without a gate the
+ * whole configuration plane stays loopback-same-origin. An ARMED gate lifts
+ * the pin: the session cookie is the authentication, so the plane follows the
+ * ordinary trusted-host fence for authenticated requests.
+ * `llm.discoverModels` belongs to that plane on both counts: it carries a
+ * draft credential, and it makes the HOST issue a GET to a URL the caller
+ * chose and reports back the status or the parsed body — an anonymous LAN
+ * caller would have a probe for whatever the host can reach and the browser
+ * cannot.
  *
  * The model catalog (`llm.providers`, `llm.models`) is deliberately NOT here:
  * it carries provider ids, display names, and model lists — no endpoints,
@@ -131,20 +173,47 @@ export function apply(ctx: Context, config?: ConnectionConfig): void {
   // The Loader resolves schema defaults; hand-built test contexts may pass none.
   const trustedHosts = config?.trustedHosts ?? []
   const maxRequestBodyBytes = config?.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES
+  // An explicit empty credential would silently disable the gate it was meant
+  // to arm; fail the load instead of serving the surface without protection.
+  if (config?.accessToken === '' || config?.superPassword === '') {
+    throw new Error('client-connection: accessToken and superPassword must not be empty; omit them to serve without authentication')
+  }
+  const gate = new AccessGate({
+    ...config?.accessToken !== undefined && { accessToken: config.accessToken },
+    ...config?.sessionTtlMs !== undefined && { sessionTtlMs: config.sessionTtlMs },
+    ...config?.superPassword !== undefined && { superPassword: config.superPassword },
+    ...config?.recoveryQuestions !== undefined && { recoveryQuestions: config.recoveryQuestions },
+  })
   // Config boundary: a malformed entry fails the load loudly here rather than
   // silently authorizing its hostname prefix at request time.
   for (const entry of trustedHosts) assertTrustedAuthority(entry)
   if (ctx.get('apiProxy') !== undefined) assertImageBodyCapacity(ctx, maxRequestBodyBytes)
-  const connection = new HostConnectionService(ctx, trustedHosts)
+  // OpenClaw-style guardrail: declaring remote serving authorities without an
+  // access token means every device that can reach this machine's URL can
+  // operate the agent. Warn loudly at boot — the browser-trust fence is a
+  // reachability policy, not authentication.
+  if (trustedHosts.length > 0 && !gate.enabled) {
+    ctx.logger.warn(
+      'client-connection: serving trusted remote authorities without an access token; '
+      + 'anyone who can open this server\'s URL can operate the agent. '
+      + 'Arm the gate with `--access-token <secret>` (dsh web) or connection.accessToken.',
+    )
+  }
+  const connection = new HostConnectionService(ctx, trustedHosts, gate)
   const fetchHandler = connection.createSharedFetchHandler(API_PATH, {
     async fetch(request) {
       const pathname = new URL(request.url).pathname
       const method = pathname.startsWith(`${API_PATH}/`)
         ? pathname.slice(API_PATH.length + 1)
         : undefined
+      // The loopback pin exists to protect the configuration plane while no
+      // authentication exists. An armed gate authenticates every request that
+      // reaches this handler (the shared channel answered 401 otherwise), so
+      // the pin lifts and the ordinary trusted-host fence applies.
       if (method !== undefined
         && PRIVILEGED_METHODS.has(method)
-        && !isTrustedApiRequest(request, [])) {
+        && !isTrustedApiRequest(request, [])
+        && !gate.enabled) {
         return new Response('forbidden', { status: 403 })
       }
       if (request.method === 'GET' && (pathname === MUX_EVENTS_PATH || pathname === HOST_EVENTS_PATH)) {
@@ -183,6 +252,13 @@ export function apply(ctx: Context, config?: ConnectionConfig): void {
         handler: (req, socket, head) => {
           if (!isTrustedApiRequest(req, trustedHosts)) {
             rejectWebSocketUpgrade(socket)
+            return
+          }
+          // The handshake carries the session cookie like any same-origin
+          // request; a gated deployment without one is refused here, before
+          // any event frame leaks to the unauthenticated socket.
+          if (gate.enabled && !gate.hasSession(req.headers)) {
+            rejectWebSocketUpgrade(socket, 401)
             return
           }
           return handle(req, socket, head)

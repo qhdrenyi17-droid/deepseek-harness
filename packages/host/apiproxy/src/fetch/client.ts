@@ -230,6 +230,25 @@ const DEFAULT_TIMEOUT_MS = 30_000
 /** Whether a unary call uses the transport health deadline or only caller/connection cancellation. */
 type UnaryTimeoutPolicy = 'default' | 'caller-signal-only'
 
+/**
+ * Transport-level HTTP failure carrying the status the server answered. The
+ * connection layer distinguishes an access-token refusal (401) from other
+ * transport faults so it can pause for a login instead of retrying forever.
+ */
+export class TransportHttpError extends Error {
+  /** The HTTP status the carrier answered. */
+  readonly status: number
+
+  /**
+   * @param status - the non-2xx HTTP status.
+   * @param path - the request path that failed.
+   */
+  constructor(status: number, path: string) {
+    super(`transport failure for ${path}: HTTP ${status}`)
+    this.status = status
+  }
+}
+
 /** URL base for in-process handler injection (fake authority, opencode precedent). */
 const INTERNAL_BASE = 'http://dsh.internal'
 
@@ -321,7 +340,7 @@ export abstract class AbstractApiClient implements IApiClient {
       body: JSON.stringify(body),
       ...requestSignal === undefined ? {} : { signal: requestSignal },
     })
-    if (!response.ok) throw new Error(`transport failure for ${path}: HTTP ${response.status}`)
+    if (!response.ok) throw new TransportHttpError(response.status, path)
     return response
   }
 
@@ -373,7 +392,7 @@ export abstract class AbstractApiClient implements IApiClient {
     onOpen?: () => void,
   ): AsyncGenerator<RpcRequest<F>> {
     const response = await this.doFetch(new URL(path, this.resolveBase()), { signal })
-    if (!response.ok || response.body === null) throw new Error(`transport failure for ${path}: HTTP ${response.status}`)
+    if (!response.ok || response.body === null) throw new TransportHttpError(response.status, path)
     onOpen?.()
     const reader = response.body.getReader()
     const decoder = new TextDecoder()

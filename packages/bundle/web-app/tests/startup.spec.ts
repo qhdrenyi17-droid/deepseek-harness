@@ -58,6 +58,8 @@ export const apply = ctx => globalThis.__webStartupApply(ctx)
     "    host: !!js ctx.webStartup.host ?? '127.0.0.1'",
     '    port: !!js ctx.webStartup.port ?? 3080',
     '    trustedHosts: !!js ctx.webStartup.trustedHosts',
+    '    accessToken: !!js ctx.webStartup.accessToken',
+    '    superPassword: !!js ctx.webStartup.superPassword',
     '- id: provider',
     `  name: ${pathToFileURL(join(dir, 'provider.mjs')).href}`,
     '',
@@ -92,11 +94,15 @@ describe('web command-line provider', () => {
       '--port', '8080',
       '--trusted-host', 'lab.internal', 'lab-2.internal',
       '--trusted-host', '10.0.0.9',
+      '--access-token', 'gate-secret',
+      '--super-password', 'master-key',
     ])
     expect(values).toEqual({
       host: '127.0.0.1',
       port: 8080,
       trustedHosts: ['lab.internal', 'lab-2.internal', '10.0.0.9'],
+      accessToken: 'gate-secret',
+      superPassword: 'master-key',
     })
     expect(observed.readerConfig).toEqual(values)
     expect(observed.exits).toEqual([])
@@ -116,9 +122,24 @@ describe('web command-line provider', () => {
     const { values, observed } = await bootProvider(['--help'])
     expect(observed.out).toContain('dsh --profile web')
     expect(observed.out).toContain('--trusted-host')
+    expect(observed.out).toContain('--access-token')
     expect(values).toBeUndefined()
     expect(observed.readerConfig).toBeUndefined()
     expect(observed.exits).toEqual([0])
+  })
+
+  it('rejects an empty credential before the consumer activates', async () => {
+    const { values, observed } = await bootProvider(['--super-password', ''])
+    expect(observed.out).toContain('--access-token and --super-password must not be empty')
+    expect(values).toBeUndefined()
+    expect(observed.readerConfig).toBeUndefined()
+    expect(observed.exits).toEqual([1])
+
+    const after = await bootProvider(['--access-token', ''])
+    expect(after.observed.out).toContain('--access-token and --super-password must not be empty')
+    expect(after.values).toBeUndefined()
+    expect(after.observed.readerConfig).toBeUndefined()
+    expect(after.observed.exits).toEqual([1])
   })
 
   it('rejects a non-numeric port before the consumer activates', async () => {

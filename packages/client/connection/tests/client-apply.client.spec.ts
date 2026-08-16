@@ -395,4 +395,79 @@ describe('connection client apply', () => {
     await expect(handle.rpc.call('/api', 'unknown/read', { args: { agentId: 'fx-alpha' } }))
       .rejects.toThrow(/endpoint.*unavailable/)
   })
+
+  it('exposes a no-op auth face and a state source in fixture mode', async () => {
+    ;(globalThis as Win).location = { hostname: 'localhost', search: '?fixture' }
+    const handle = await mount()
+    expect(await handle.auth.status()).toEqual({ enabled: false, authenticated: true })
+    expect(await handle.auth.login('anything')).toBe(true)
+    await expect(handle.auth.logout()).resolves.toBeUndefined()
+    expect(await handle.auth.questions()).toEqual([])
+    expect(await handle.auth.recover([])).toBe(true)
+    expect(() => handle.retry()).not.toThrow()
+
+    const states: Array<string | undefined> = []
+    const off = handle.state.subscribe(() => { states.push(handle.state.getSnapshot()) })
+    expect(handle.state.getSnapshot()).toBeUndefined()
+    const loop = handle.start({})
+    await vi.waitFor(() => { expect(handle.state.getSnapshot()).toBe('connected') })
+    loop.stop()
+    expect(handle.state.getSnapshot()).toBeUndefined()
+    expect(states).toEqual(['connected', undefined])
+    off()
+  })
+
+  it('probes /api/auth/status and posts logins through fetch on the real client', async () => {
+    ;(globalThis as Win).location = { hostname: 'localhost', search: '', origin: 'http://localhost:3080' }
+    const handle = await mount()
+    const original = globalThis.fetch
+    const calls: { url: string; method: string; body?: string }[] = []
+    globalThis.fetch = async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        ...typeof init?.body === 'string' ? { body: init.body } : {},
+      })
+      if (url.endsWith('/api/auth/status')) {
+        return Response.json({ enabled: true, authenticated: false })
+      }
+      if (url.endsWith('/api/auth/recovery-questions')) {
+        return Response.json({ enabled: true, questions: ['First pet?'] })
+      }
+      return new Response('ok', { status: 200 })
+    }
+    try {
+      expect(await handle.auth.status()).toEqual({ enabled: true, authenticated: false })
+      expect(await handle.auth.login('secret')).toBe(true)
+      await handle.auth.logout()
+      expect(await handle.auth.questions()).toEqual(['First pet?'])
+      expect(await handle.auth.recover(['Rex'])).toBe(true)
+    } finally {
+      globalThis.fetch = original
+    }
+    expect(calls.map(call => call.url)).toEqual([
+      'http://localhost:3080/api/auth/status',
+      'http://localhost:3080/api/auth/login',
+      'http://localhost:3080/api/auth/logout',
+      'http://localhost:3080/api/auth/recovery-questions',
+      'http://localhost:3080/api/auth/recover',
+    ])
+    expect(calls[1]?.method).toBe('POST')
+    expect(JSON.parse(calls[1]?.body ?? '{}')).toEqual({ token: 'secret' })
+    expect(calls[4]?.method).toBe('POST')
+    expect(JSON.parse(calls[4]?.body ?? '{}')).toEqual({ answers: ['Rex'] })
+  })
+
+  it('treats an unreachable status endpoint as an ungated surface', async () => {
+    ;(globalThis as Win).location = { hostname: 'localhost', search: '', origin: 'http://localhost:3080' }
+    const handle = await mount()
+    const original = globalThis.fetch
+    globalThis.fetch = async () => { throw new TypeError('network down') }
+    try {
+      expect(await handle.auth.status()).toEqual({ enabled: false, authenticated: false })
+    } finally {
+      globalThis.fetch = original
+    }
+  })
 })

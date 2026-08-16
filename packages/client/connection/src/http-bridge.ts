@@ -4,6 +4,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { PEER_HEADER } from './auth-paths.ts'
 
 /** Default carrier cap for all HTTP RPC bodies: sized for the default
  * aggregate image limit (100 MiB) after base64 expansion plus envelope
@@ -68,7 +69,13 @@ export async function bridge(
   requests; the fields are only optional on the client-side IncomingMessage type */
   const request = new Request(new URL(req.url ?? '/', 'http://dsh.internal'), {
     method: req.method ?? 'GET',
-    headers: Object.fromEntries(Object.entries(req.headers).filter(([, v]) => typeof v === 'string') as [string, string][]),
+    headers: {
+      // The gate's failed-attempt throttle keys on the socket peer. The value
+      // is stamped here from the socket and overwrites whatever the client
+      // sent, so it cannot be spoofed through a crafted header.
+      ...Object.fromEntries(Object.entries(req.headers).filter(([, v]) => typeof v === 'string') as [string, string][]),
+      [PEER_HEADER]: req.socket?.remoteAddress ?? 'unknown',
+    },
     ...chunks.length > 0 ? { body: Buffer.concat(chunks) } : {},
     signal: abort.signal,
   })
