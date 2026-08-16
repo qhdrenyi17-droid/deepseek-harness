@@ -186,6 +186,50 @@ describe('PiAiAdapter provider routing', () => {
     expect(server.requests).toEqual([])
   })
 
+  describe('developer-role system prompt compat', () => {
+    /**
+     * A hand-declared reasoning route on an endpoint pi-ai cannot recognize.
+     * pi-ai's URL auto-detection treats such an endpoint as supporting the
+     * `developer` role (DashScope's compatible-mode is one that does not), so
+     * the switch is what corrects the wire role.
+     */
+    async function reasoningRoute(serverUrl: string, overrides: Record<string, unknown> = {}): Promise<Context> {
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(LlmPiAi, {
+        providers: {
+          'acme-gateway': {
+            apiKeyEnv: 'PI_TEST_KEY',
+            api: 'openai-completions',
+            baseURL: serverUrl,
+            models: [{
+              id: 'acme-think',
+              reasoningEfforts: { off: null, high: 'high' },
+            }],
+            ...overrides,
+          },
+        },
+      })
+      return ctx
+    }
+
+    it('sends the system prompt as developer by pi-ai URL auto-detection', async () => {
+      const server = await mockServer([{ events: textEvents }])
+      const ctx = await reasoningRoute(server.url)
+      await assemble(ctx, { provider: 'acme-gateway', model: 'acme-think', system: 'be brief', messages: [] })
+      const messages = (server.requests[0] as { messages: { role: string }[] }).messages
+      expect(messages[0]?.role).toBe('developer')
+    })
+
+    it('sends the system prompt as system when the route rejects the developer role', async () => {
+      const server = await mockServer([{ events: textEvents }])
+      const ctx = await reasoningRoute(server.url, { compat: { supportsDeveloperRole: false } })
+      await assemble(ctx, { provider: 'acme-gateway', model: 'acme-think', system: 'be brief', messages: [] })
+      const messages = (server.requests[0] as { messages: { role: string }[] }).messages
+      expect(messages[0]?.role).toBe('system')
+    })
+  })
+
   it('uses the catalog API implementation, including OpenAI Responses', async () => {
     const server = await mockServer([{ status: 401, body: JSON.stringify({ error: { message: 'expected mock failure' } }) }])
     const ctx = new Context()

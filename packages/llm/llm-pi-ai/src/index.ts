@@ -35,6 +35,8 @@
  *         # Reasoning dialect for a URL pi-ai cannot recognize.
  *         compat:
  *           thinkingFormat: deepseek
+ *           # A gateway that rejects the `developer` role gets `system`.
+ *           supportsDeveloperRole: false
  *         models:
  *           - id: acme-large
  *             name: Acme Large

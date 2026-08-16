@@ -35,6 +35,11 @@ describe('reasoning schema boundary', () => {
   it('rejects a thinking format outside the offered set', () => {
     expect(configWith({ compat: { thinkingFormat: 'quantum' } })).toThrow(/expected/)
   })
+
+  it('rejects a non-boolean developer-role switch at the write that produced it', () => {
+    expect(configWith({ compat: { supportsDeveloperRole: 'maybe' } })).toThrow(/expected/)
+    expect(routeWith({ compat: { supportsDeveloperRole: 1 } })).toThrow(/expected/)
+  })
 })
 
 describe('modality schema boundary', () => {
